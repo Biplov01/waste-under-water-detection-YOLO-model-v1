@@ -1,0 +1,264 @@
+/**
+ * Sync LeaveCal ICS → Google Calendar + BigQuery
+ */
+function syncLeaveCalToGoogleCal() {
+  const startTime = new Date();
+  Logger.log("=== Sync Started at: " + startTime.toISOString() + " ===");
+
+  const icsUrl =
+    "https://doc.finlert.com/calendars/aaa7d344-d010-4c84-bc3d-47c29884b7b0/combined.ics";
+
+  const calendarId =
+    "jasonlofficefurniture@gmail.com";
+  const calendar = CalendarApp.getCalendarById(calendarId);
+  if (!calendar)
+    throw new Error("❌ Destination calendar not found or access denied.");
+
+  const projectId = "jasonlbigquery";
+  const datasetId = "gyrovi_dev_1";
+  const tableId = "ics_events_leavecal";
+
+  Logger.log("Fetching ICS file...");
+  let icsContent;
+  try {
+    const response = UrlFetchApp.fetch(icsUrl, { muteHttpExceptions: true });
+    if (response.getResponseCode() !== 200) {
+      throw new Error(
+        "Failed to fetch ICS file. Status: " + response.getResponseCode()
+      );
+    }
+    icsContent = unfoldICSLines(response.getContentText()); // unfold wrapped lines
+  } catch (err) {
+    Logger.log("❌ Error fetching ICS: " + err);
+    return;
+  }
+
+  const now = new Date();
+  const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const futureCutoff = new Date("2030-01-01T00:00:00Z");
+  oneWeekAgo.setHours(0, 0, 0, 0);
+
+  Logger.log(
+    "Syncing events from: " + oneWeekAgo.toISOString().split("T")[0]
+  );
+
+  const events = icsContent.split("BEGIN:VEVENT");
+  Logger.log("Total raw events in ICS: " + (events.length - 1));
+
+  const icsEvents = [];
+
+  for (let i = 1; i < events.length; i++) {
+    const ev = events[i];
+    const summaryMatch = ev.match(/SUMMARY:(.+)/);
+    const startMatch = ev.match(/DTSTART(?:;[^:]+)?:([\dT]+(?:Z)?)/);
+    const endMatch = ev.match(/DTEND(?:;[^:]+)?:([\dT]+(?:Z)?)/);
+    const tzidMatch = ev.match(/DTSTART;TZID=([^:]+):/);
+    const uidMatch = ev.match(/UID:(.+)/);
+
+    if (summaryMatch && startMatch && endMatch) {
+      const title = summaryMatch[1].trim();
+      if (!/^Leave:/i.test(title)) continue;
+
+      const startDate = parseICSToDate(
+        startMatch[1],
+        tzidMatch ? tzidMatch[1] : null
+      );
+      let endDate = parseICSToDate(
+        endMatch[1],
+        tzidMatch ? tzidMatch[1] : null
+      );
+
+      // Fix Google all-day exclusive end
+      if (isAllDay(startMatch[1]) && isAllDay(endMatch[1])) {
+        endDate = new Date(endDate.getTime() + 24 * 60 * 60 * 1000);
+      }
+
+      const uid = uidMatch ? uidMatch[1].trim() : null;
+
+      if (startDate >= oneWeekAgo) {
+        icsEvents.push({ title, startDate, endDate, uid });
+      }
+    }
+  }
+
+  Logger.log("Filtered Leave events to sync: " + icsEvents.length);
+
+  const rows = icsEvents.map((ev) => ({
+    json: {
+      uid: ev.uid,
+      source: "LeaveCal",
+      summary: ev.title,
+      dtstart: ev.startDate.toISOString(),
+      dtend: ev.endDate.toISOString(),
+    },
+  }));
+
+  if (rows.length > 0) {
+    BigQuery.Tabledata.insertAll(
+      { kind: "bigquery#tableDataInsertAllRequest", rows: rows },
+      projectId,
+      datasetId,
+      tableId
+    );
+  }
+
+  const gcalEvents = calendar.getEvents(oneWeekAgo, futureCutoff);
+  Logger.log("Google Calendar events in range: " + gcalEvents.length);
+
+  let deleted = 0,
+    updated = 0,
+    created = 0;
+
+  const gcalUIDMap = {};
+  const gcalKeyMap = {};
+
+  gcalEvents.forEach((e) => {
+    const desc = e.getDescription() || "";
+    const match = desc.match(/UID:(.+)/);
+    if (match) gcalUIDMap[match[1].trim()] = e;
+
+    const key = makeEventKey(e.getTitle(), e.getStartTime(), e.getEndTime());
+    gcalKeyMap[key] = e;
+  });
+
+  const icsUIDs = new Set(icsEvents.map((e) => e.uid).filter(Boolean));
+  const icsKeys = new Set(
+    icsEvents.map((e) => makeEventKey(e.title, e.startDate, e.endDate))
+  );
+
+  gcalEvents.forEach((e) => {
+    const desc = e.getDescription() || "";
+    const uidMatch = desc.match(/UID:(.+)/);
+    const uid = uidMatch ? uidMatch[1].trim() : null;
+    const key = makeEventKey(e.getTitle(), e.getStartTime(), e.getEndTime());
+
+    if (uid && !icsUIDs.has(uid) && !icsKeys.has(key)) {
+      if (shouldDeleteEvent(uid, projectId, datasetId, tableId)) {
+        e.deleteEvent();
+        Logger.log("🗑 Deleted event UID:" + uid + " Title:" + e.getTitle());
+        deleted++;
+      }
+    }
+  });
+
+  // Upsert ICS events → Google Calendar
+  const batchSize = 20;
+  const sleepTime = 500;
+
+  icsEvents.forEach((ev, index) => {
+    let gEvent = null;
+
+    if (ev.uid && gcalUIDMap[ev.uid]) {
+      gEvent = gcalUIDMap[ev.uid];
+    } else {
+      const key = makeEventKey(ev.title, ev.startDate, ev.endDate);
+      if (gcalKeyMap[key]) gEvent = gcalKeyMap[key];
+    }
+
+    if (gEvent) {
+      if (
+        gEvent.getTitle() !== ev.title ||
+        gEvent.getStartTime().getTime() !== ev.startDate.getTime() ||
+        gEvent.getEndTime().getTime() !== ev.endDate.getTime()
+      ) {
+        gEvent.setTitle(ev.title);
+        gEvent.setTime(ev.startDate, ev.endDate);
+
+        let desc = gEvent.getDescription() || "";
+        if (!desc.includes("UID:"))
+          desc += "\nUID:" + (ev.uid || "N/A") + "\nSource:LeaveCal";
+        gEvent.setDescription(desc);
+
+        Logger.log("✏️ Updated event " + ev.title);
+        updated++;
+      }
+    } else {
+      const newEvent = calendar.createEvent(ev.title, ev.startDate, ev.endDate);
+      newEvent.setDescription("UID:" + (ev.uid || "N/A") + "\nSource:LeaveCal");
+      Logger.log("➕ Created event " + ev.title);
+      created++;
+    }
+
+    if ((index + 1) % batchSize === 0) Utilities.sleep(sleepTime);
+  });
+
+  const endTime = new Date();
+  Logger.log("=== Sync Finished at: " + endTime.toISOString() + " ===");
+  Logger.log(
+    "Summary: Created=" + created + ", Updated=" + updated + ", Deleted=" + deleted
+  );
+  Logger.log("Total time taken (s): " + (endTime - startTime) / 1000);
+}
+
+/**
+ * Check if event should be deleted (exists in BigQuery as LeaveCal source)
+ */
+function shouldDeleteEvent(uid, projectId, datasetId, tableId) {
+  if (!uid) return false;
+
+  const query = `
+    SELECT COUNT(1) AS cnt
+    FROM \`${projectId}.${datasetId}.${tableId}\`
+    WHERE uid = @uid AND source = "LeaveCal"
+  `;
+
+  const results = BigQuery.Jobs.query(
+    {
+      query: query,
+      useLegacySql: false,
+      parameterMode: "NAMED",
+      queryParameters: [
+        {
+          name: "uid",
+          parameterType: { type: "STRING" },
+          parameterValue: { value: uid },
+        },
+      ],
+    },
+    projectId
+  );
+
+  const rows = results.jobComplete && results.rows ? results.rows : [];
+  return rows.length && rows[0].f[0].v === "1"; // ✅ Only delete if in BQ as LeaveCal
+}
+
+/**
+ * Helpers
+ */
+function parseICSToDate(icsDate, tzid) {
+  if (/^\d{8}$/.test(icsDate)) {
+    return new Date(
+      parseInt(icsDate.substring(0, 4), 10),
+      parseInt(icsDate.substring(4, 6), 10) - 1,
+      parseInt(icsDate.substring(6, 8), 10)
+    );
+  }
+
+  const year = parseInt(icsDate.substring(0, 4), 10);
+  const month = parseInt(icsDate.substring(4, 6), 10) - 1;
+  const day = parseInt(icsDate.substring(6, 8), 10);
+  const hour = parseInt(icsDate.substring(9, 11) || "0", 10);
+  const min = parseInt(icsDate.substring(11, 13) || "0", 10);
+  const sec = parseInt(icsDate.substring(13, 15) || "0", 10);
+
+  let d = new Date(Date.UTC(year, month, day, hour, min, sec));
+
+  if (!icsDate.endsWith("Z") && tzid) {
+    try {
+      d = new Date(year, month, day, hour, min, sec);
+    } catch (_) {}
+  }
+  return d;
+}
+
+function isAllDay(icsDate) {
+  return /^\d{8}$/.test(icsDate);
+}
+
+function makeEventKey(title, start, end) {
+  return [title.trim(), start.getTime(), end.getTime()].join("|");
+}
+
+function unfoldICSLines(icsText) {
+  return icsText.replace(/\r?\n[ \t]/g, "");
+}
